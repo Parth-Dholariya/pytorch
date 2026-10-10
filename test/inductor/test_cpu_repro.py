@@ -38,6 +38,7 @@ from torch._prims_common import is_float_dtype
 from torch.autograd.functional import vjp
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional as F
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     get_gcc_major_version,
     instantiate_parametrized_tests,
@@ -8032,6 +8033,105 @@ class CPUReproTests(TestCase):
             for fn in [fn_cmp_slice, fn_cmp_pad, fn_to_bool]:
                 self.common(fn, (a,))
             self.common(fn_bitwise_bool, (a, b))
+
+
+class StdPrecisionTests(TestCase):
+    @parametrize("op", ("std", "std_mean"))
+    @parametrize("correction", (0, 1))
+    @parametrize("exp", (-100, 0, 100))
+    @parametrize("layout", ("flat", "rows", "strided"))
+    def test_std_precision(self, device, op, correction, exp, layout):
+        s = 2.0**exp
+        x = torch.tensor([-s, s], dtype=torch.float32, device=device)
+        if layout != "flat":
+            x = x.repeat(3, 513)
+        if layout == "strided":
+            x = x.T.contiguous().T
+        dim = None if layout == "flat" else -1
+        keepdim = layout != "flat"
+        fn = getattr(torch, op)
+
+        def f(x):
+            out = fn(x, dim=dim, correction=correction, keepdim=keepdim)
+            return out if isinstance(out, tuple) else (out,)
+
+        a = x.double().requires_grad_(True)
+        b = x.detach().clone().requires_grad_(True)
+        ref = f(a)
+        out = torch.compile(f, backend="inductor", fullgraph=True)(b)
+        (ga,) = torch.autograd.grad(sum(v.sum() for v in ref), a)
+        (gb,) = torch.autograd.grad(sum(v.sum() for v in out), b)
+
+        self.assertEqual(out[0], ref[0].float(), rtol=1e-6, atol=0)
+        if op == "std_mean":
+            mean = out[1].double() / s
+            self.assertEqual(mean, torch.zeros_like(mean), rtol=0, atol=1e-7)
+        self.assertEqual(gb, ga.float(), rtol=1e-6, atol=1e-7)
+
+    @parametrize("op", ("std", "std_mean"))
+    def test_std_precision_overloads(self, device, op):
+        fn = getattr(torch, op)
+
+        def f(x):
+            return (
+                fn(x),
+                fn(x, False),
+                fn(x, -1, False),
+                fn(x, dim=0, correction=0.5, keepdim=True),
+            )
+
+        x = torch.tensor([[-1.0, 1.0], [3.0, 5.0]], device=device)
+        out = torch.compile(f, backend="inductor", fullgraph=True)(x)
+        self.assertEqual(out, f(x), rtol=1e-6, atol=0)
+
+    @parametrize("op", ("std", "std_mean"))
+    @parametrize(
+        "dtype", (torch.float16, torch.bfloat16, torch.float64, torch.complex64)
+    )
+    def test_std_precision_dtype(self, device, op, dtype):
+        fn = getattr(torch, op)
+
+        def f(x):
+            return fn(x, dim=-1, correction=0, keepdim=True)
+
+        x = torch.tensor([[-1.0, 1.0], [3.0, 5.0]], device=device, dtype=dtype)
+        out = torch.compile(f, backend="inductor", fullgraph=True)(x)
+        self.assertEqual(out, f(x))
+
+    def test_std_precision_vector_casts(self, device):
+        m = torch.finfo(torch.float32).max
+        vals = [
+            -float("inf"),
+            -m,
+            -(2.0**100),
+            -1.0,
+            -(2.0**-100),
+            -(2.0**-149),
+            -0.0,
+            0.0,
+            2.0**-149,
+            2.0**-100,
+            1.0,
+            2.0**100,
+            m,
+            float("inf"),
+            float("nan"),
+        ]
+        x = torch.tensor(vals, dtype=torch.float32, device=device).repeat(3)
+
+        def f(x):
+            y = x.double()
+            return y, (y * 1.3).float()
+
+        ref = f(x)
+        out = torch.compile(f, backend="inductor", fullgraph=True)(x)
+        self.assertEqual(out, ref, rtol=0, atol=0, equal_nan=True)
+        for a, b in zip(out, ref):
+            mask = torch.isfinite(b)
+            self.assertEqual(torch.signbit(a[mask]), torch.signbit(b[mask]))
+
+
+instantiate_device_type_tests(StdPrecisionTests, globals(), only_for="cpu")
 
 
 if __name__ == "__main__":

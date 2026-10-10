@@ -2,6 +2,7 @@
 
 #include <ATen/cpu/vec/intrinsics.h>
 #include <ATen/cpu/vec/vec512/vec512_bfloat16.h>
+#include <ATen/cpu/vec/vec512/vec512_double.h>
 #include <ATen/cpu/vec/vec_base.h>
 #include <ATen/cpu/vec/vec_convert.h>
 
@@ -9,6 +10,26 @@ namespace at::vec {
 inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_AVX512) && !defined(_MSC_VER)
+
+template <>
+struct VecConvert<double, 2, float, 1> {
+  static inline VectorizedN<double, 2> apply(const VectorizedN<float, 1>& src) {
+    VectorizedN<double, 2> res;
+    res[0] = _mm512_cvtps_pd(_mm512_castps512_ps256(src[0]));
+    res[1] = _mm512_cvtps_pd(_mm512_extractf32x8_ps(src[0], 1));
+    return res;
+  }
+};
+
+template <>
+struct VecConvert<float, 1, double, 2> {
+  static inline VectorizedN<float, 1> apply(const VectorizedN<double, 2>& src) {
+    auto lo = _mm512_cvtpd_ps(src[0]);
+    auto hi = _mm512_cvtpd_ps(src[1]);
+    return Vectorized<float>(
+        _mm512_insertf32x8(_mm512_castps256_ps512(lo), hi, 1));
+  }
+};
 
 template <>
 struct VecConvert<float, 1, BFloat16, 1> {

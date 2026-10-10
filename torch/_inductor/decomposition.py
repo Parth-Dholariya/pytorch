@@ -37,7 +37,12 @@ from torch._prims_common import (
     suggest_memory_format,
     type_to_dtype,
 )
-from torch._refs import native_layer_norm as decomp_native_layer_norm
+from torch._prims_common.wrappers import out_wrapper
+from torch._refs import (
+    native_layer_norm as decomp_native_layer_norm,
+    std as decomp_std,
+    std_mean as decomp_std_mean,
+)
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     statically_known_true,
@@ -149,6 +154,8 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._foreach_addcdiv_,
     aten.lerp,
     aten.lerp_,
+    aten.std,
+    aten.std_mean,
     aten.special_log_ndtr,  # inductor re-registers with copysign wrapper (#187336)
 ]
 
@@ -162,6 +169,30 @@ def register_decomposition(
         if op in decompositions:
             log.warning("duplicate decomp: %s", ops)
     return decomp.register_decomposition(ops, decompositions)
+
+
+@register_decomposition(aten.std)
+@out_wrapper()
+def std(a, dim=None, unbiased=None, keepdim=False, *, correction=None):
+    dtype = a.dtype
+    promote = a.device.type == "cpu" and dtype == torch.float32
+    if promote:
+        a = a.to(torch.float64)
+    out = decomp_std(a, dim, unbiased, keepdim, correction=correction)
+    return out.to(dtype) if promote else out
+
+
+@register_decomposition(aten.std_mean)
+@out_wrapper("out0", "out1")
+def std_mean(a, dim=None, *, unbiased=None, keepdim=False, correction=None):
+    dtype = a.dtype
+    promote = a.device.type == "cpu" and dtype == torch.float32
+    if promote:
+        a = a.to(torch.float64)
+    out = decomp_std_mean(
+        a, dim, unbiased=unbiased, keepdim=keepdim, correction=correction
+    )
+    return tuple(x.to(dtype) for x in out) if promote else out
 
 
 @register_decomposition(aten.adaptive_max_pool3d.default)
